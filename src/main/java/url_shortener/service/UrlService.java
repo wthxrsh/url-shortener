@@ -1,6 +1,8 @@
 package url_shortener.service;
 
 import org.springframework.stereotype.Service;
+import org.springframework.security.access.AccessDeniedException;
+import url_shortener.entity.AppUser;
 import url_shortener.entity.Url;
 import url_shortener.exception.UrlNotFoundException;
 import url_shortener.repository.UrlRepository;
@@ -28,7 +30,8 @@ public class UrlService {
 
     public Url createShortUrl(
             String originalUrl,
-            LocalDateTime expiresAt) {
+            LocalDateTime expiresAt,
+            AppUser user) {
 
         String shortCode = generateUniqueShortCode();
         if (expiresAt != null &&
@@ -46,6 +49,7 @@ public class UrlService {
         url.setCreatedAt(LocalDateTime.now());
         url.setExpiresAt(expiresAt);
         url.setClickCount(0L);
+        url.setUser(user);
 
         Url savedUrl = urlRepository.save(url);
 
@@ -172,13 +176,20 @@ public class UrlService {
         urlRepository.save(url);
     }
 
-    public Url getStatistics(String shortCode) {
+    public Url getStatistics(String shortCode, AppUser user) {
 
-        return urlRepository.findByShortCode(shortCode)
+        Url url = urlRepository.findByShortCode(shortCode)
                 .orElseThrow(() ->
                         new UrlNotFoundException(
                                 "Short URL not found"
                         )
                 );
+
+        if (url.getUser() == null ||
+                !url.getUser().getId().equals(user.getId())) {
+            throw new AccessDeniedException("You do not have access to this URL");
+        }
+
+        return url;
     }
 }

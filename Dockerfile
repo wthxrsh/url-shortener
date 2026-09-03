@@ -2,7 +2,11 @@ FROM eclipse-temurin:25-jdk
 
 WORKDIR /app
 
-COPY target/*.jar app.jar
+RUN useradd --create-home --shell /usr/sbin/nologin appuser
+
+COPY --chown=appuser:appuser target/*.jar app.jar
+
+USER appuser
 
 EXPOSE 8080
 
