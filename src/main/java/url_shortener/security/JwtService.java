@@ -1,6 +1,7 @@
 package url_shortener.security;
 
 import io.jsonwebtoken.Claims;
+import io.jsonwebtoken.JwtException;
 import io.jsonwebtoken.Jwts;
 import io.jsonwebtoken.io.Decoders;
 import io.jsonwebtoken.security.Keys;
@@ -41,9 +42,13 @@ public class JwtService {
     }
 
     public boolean isValid(String token, String email) {
-        Claims claims = extractClaims(token);
-        return email.equals(claims.getSubject()) &&
-                claims.getExpiration().after(new Date());
+        try {
+            Claims claims = extractClaims(token);
+            return email.equals(claims.getSubject()) &&
+                    claims.getExpiration().after(new Date());
+        } catch (JwtException | IllegalArgumentException exception) {
+            return false;
+        }
     }
 
     private Claims extractClaims(String token) {

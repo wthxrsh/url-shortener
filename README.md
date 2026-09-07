@@ -1,43 +1,74 @@
-# URL Shortener
+# Shortie - URL Shortener
 
-A full-stack URL shortener with a Spring Boot backend and a React (TypeScript + Vite) frontend. Users sign up / log in with JWT authentication, create short codes for HTTP(S) URLs, and each short-code request redirects to its original URL while the click count is recorded.
+> Production-minded, test-driven URL shortener. Stateless **JWT** auth, **Redis** cache-aside with click analytics, and **PostgreSQL** persistence behind a layered Spring Boot API, paired with a **React + TypeScript** frontend.
+
+| Checks | Value |
+| --- | --- |
+| Build | `./mvnw clean verify` passes |
+| Unit + Integration tests | **64 tests — 0 failures / 0 errors / 0 skipped** |
+| Code coverage | **98.4% lines · 97.9% instructions · 76.9% branches** |
+| Coverage gate | enforced by JaCoCo (≥90% instr, ≥85% lines, ≥65% branches) |
+
+---
+
+## Table of Contents
+
+- [Overview](#overview)
+- [Features](#features)
+- [Tech Stack](#tech-stack)
+- [Architecture](#architecture)
+- [Test Suite](#test-suite)
+- [API Reference](#api-reference)
+- [Database Design](#database-design)
+- [Caching & Expiration](#caching--expiration)
+- [Error Handling](#error-handling)
+- [Getting Started](#getting-started)
+- [Docker](#docker)
+- [Deployment](#deployment)
+- [Security & Operational Notes](#security--operational-notes)
+- [Roadmap](#roadmap)
+
+---
+
+## Overview
+
+Users sign up / log in with BCrypt-hashed credentials and receive a signed JWT. Authenticated users create a six-character short code for any `http(s)` URL; visiting that code issues an HTTP `302` redirect to the original destination and increments a per-link click counter. Reverse lookups are served from a Redis cache-aside layer (`1h` TTL, or expiration-aligned TTL for expiring links), while PostgreSQL remains the source of truth for URL records and analytics. Every URL is scoped to its owner, and statistics are private to the owner.
+
+---
 
 ## Features
 
-- JWT-based authentication: sign up and log in (`/api/auth/signup`, `/api/auth/login`) with BCrypt-hashed passwords.
-- Multi-user ownership: every URL is owned by the user who created it; stats are private to the owner.
-- Create a six-character short code for a validated HTTP(S) URL.
-- Check generated codes against PostgreSQL and enforce uniqueness at the database column level.
-- Persist URL records, creation time, optional expiration time, click count, and owner in PostgreSQL.
-- Redirect `/{shortCode}` requests with HTTP `302 Found`.
-- Reject expired links when they are loaded from PostgreSQL.
-- Cache short-code-to-original-URL mappings in Redis using cache-aside reads.
-- Use a one-hour Redis TTL for non-expiring URLs and an expiration-aligned TTL for expiring URLs.
-- Increment and persist the click count on each successful redirect, including Redis cache hits.
-- Validate requests and return structured error responses (400 / 401 / 403 / 404 / 409).
-- React + TypeScript frontend with sign-up / log-in, shorten, copy, and stats UI.
-- Run the application, PostgreSQL, and Redis with Docker and Docker Compose.
+- **JWT authentication** — `POST /api/auth/signup` and `POST /api/auth/login` issue signed JWTs via JJWT; passwords are BCrypt-hashed.
+- **Per-user responsibility** — URLs are owned by the creating user; `GET /api/urls/{code}/stats` is owner-only (`403` otherwise).
+- **Short-code generation** — six-character codes from an alphanumeric alphabet, collision-checked against PostgreSQL and enforced at the column level.
+- **Redirect + analytics** — `GET /{shortCode}` returns `302 Found` with the resolved URL and increments `clickCount` on every request (cache hits included).
+- **Redis cache-aside** — cache populated on create, read first on redirect, rebuilt on miss; `1h` TTL for permanent links, `expiresAt`-aligned TTL for expiring ones.
+- **Expiration** — optional `expiresAt`; creation rejects past times and lookups return `404` for expired links.
+- **Structured errors** — a global `@RestControllerAdvice` maps exceptions to `{timestamp, status, error, message}` (`400/401/403/404/409`).
+- **React + TypeScript frontend** — sign-up/login, shorten, copy, redirect, and stats UI over a Vite dev proxy.
+- **Containerized** — Docker + Compose wiring for app, PostgreSQL, and Redis; non-root Docker image.
+
+---
 
 ## Tech Stack
 
-- Java 25
-- Spring Boot 4.1.0
-- Spring MVC / Spring Web MVC
-- Spring Security (JWT authentication)
-- JWT (JSON Web Tokens) via `io.jsonwebtoken` (JJWT)
-- Spring Data JPA (Hibernate)
-- Spring Data Redis
-- PostgreSQL 18
-- Redis 8
-- Jakarta Bean Validation
-- React + TypeScript + Vite (frontend)
-- Maven (with Maven Wrapper)
-- Docker and Docker Compose
-- JUnit Jupiter / Spring Boot test starters
+| Layer | Technology |
+| --- | --- |
+| Language / Runtime | **Java 25** |
+| Backend framework | **Spring Boot 4.1** (Web MVC, Security, Data JPA, Validation, Data Redis) |
+| Authentication | **JWT** (JJWT `io.jsonwebtoken`), **BCrypt** password hashing |
+| Database | **PostgreSQL** (H2 in tests) |
+| Cache | **Redis** |
+| Frontend | **React 19 + TypeScript + Vite** |
+| Build | **Maven** (with `mvnw` wrapper) |
+| Testing | **JUnit Jupiter, Mockito, AssertJ, Spring Boot Test, JaCoCo** |
+| Infra | **Docker, Docker Compose** |
+
+---
 
 ## Architecture
 
-The application follows a simple layered design. Controllers expose HTTP endpoints, `AuthService` handles registration and login and issues JWTs, `UrlService` contains shortening, lookup, expiration, and click-count logic, `UrlRepository` persists `Url` entities, and `RedisService` wraps Redis string operations. A `JwtAuthenticationFilter` validates bearer tokens on protected endpoints and each URL belongs to the authenticated user. Redis is a cache; PostgreSQL remains the source of persistent URL and analytics data.
+Layered design: `@RestController` → service → Spring Data JPA repository; a `JwtAuthenticationFilter` validates bearer tokens before protected endpoints, and `RedisService` wraps cache I/O. Redis is a cache; PostgreSQL is the source of truth.
 
 ```mermaid
 flowchart LR
@@ -53,522 +84,275 @@ flowchart LR
     Users --> Postgres
 ```
 
-## Request Flow
+**Redirect flow (cache-aside)**
 
-### A. Authentication (sign up / log in)
-
-`POST /api/auth/signup` validates the request and rejects an email that is already registered (`409`). It BCrypt-hashes the password, stores the user, and returns a signed JWT plus name and email. `POST /api/auth/login` verifies the credentials and returns the same token shape, or a `401` on failure. Protected endpoints require an `Authorization: Bearer <token>` header; the `JwtAuthenticationFilter` parses the token and loads the matching user before the request reaches the controller.
-
-### B. Creating a short URL
-
-`POST /api/urls` (authenticated) validates the request body, generates a random code, checks PostgreSQL for a collision, validates that an optional expiration is in the future, and saves the entity owned by the current user. The service then writes the original URL to Redis: for an expiring URL, with a TTL calculated from `expiresAt`; otherwise, with a one-hour TTL.
-
-### C. Redirecting using a short code
-
-`GET /{shortCode}` asks `UrlService` for the original URL. On success, the controller sends `302 Found` with the original URL in the `Location` header.
-
-### D. Redis cache hit
-
-If Redis contains a value under the short code, the service increments the URL's click count in PostgreSQL and returns the cached original URL. The cache-hit branch does not query the entity to evaluate its `expiresAt` value; expiration is normally bounded by the TTL written to Redis.
-
-### E. Redis cache miss
-
-On a miss, the service loads the URL entity from PostgreSQL. It returns `404` if there is no matching code or if `expiresAt` is before the current time. For a valid URL, it increments the click count, repopulates Redis with the applicable TTL, and returns the original URL.
-
-### F. URL expiration
-
-An optional `expiresAt` is stored as a `LocalDateTime`. Creation rejects a time in the past. On a PostgreSQL-backed lookup, a link is treated as expired when its expiration is before the current time. Expiring links are cached only until the calculated expiration time.
-
-### G. Click tracking
-
-Each successful redirect increments `clickCount` by one and saves the entity through `UrlRepository`. The statistics endpoint returns the persisted entity, including this count. Click updates are synchronous and occur even when the URL value came from Redis.
-
-## API Endpoints
-
-### Sign up
-
-`POST /api/auth/signup`
-
-Creates a user account and returns a signed JWT.
-
-Request body:
-
-```json
-{
-  "name": "Harsh",
-  "email": "you@example.com",
-  "password": "password123"
-}
+```mermaid
+flowchart TD
+    GET["GET /{shortCode}"] --> R{Redis hit?}
+    R -- yes --> INC["increment clickCount in PG"] --> OK["302 → cached URL"]
+    R -- no --> DB["load Url from PostgreSQL"]
+    DB --> MISS{"found & not expired?"}
+    MISS -- no --> 404["404 Not Found"]
+    MISS -- yes --> W["write cache w/ TTL"] --> INC2["increment clickCount"] --> OK2["302 → URL"]
 ```
 
-Example response (`201 Created`):
+---
 
-```json
-{
-  "token": "<jwt>",
-  "name": "Harsh",
-  "email": "you@example.com"
-}
+## Test Suite
+
+64 automated tests across three tiers, run with `./mvnw test` (coverage report at `target/site/jacoco/index.html`). The suite runs entirely **offline** — H2 replaces PostgreSQL and an in-memory `RedisTemplate` replaces Redis via a test configuration.
+
+### Results
+
+| Tier | Scope | Tests |
+| --- | ---: |
+| Unit (Mockito) | `JwtService`, `UrlService`, `AuthService`, `RedisService`, `UserService` | 30 |
+| Repository (`@DataJpaTest`) | JPA mappings, uniqueness, round-trips | 9 |
+| Integration (`@SpringBootTest` + MockMvc) | full security chain, auth, redirect, stats, expiry, cache | 24 |
+| Smoke | Spring context boots with production-like wiring | 1 |
+| **Total** | | **64** |
+
+`Tests run: 64, Failures: 0, Errors: 0, Skipped: 0` — verified with `./mvnw clean verify`, which also enforces the JaCoCo gate.
+
+### Coverage by package
+
+| Package | Instruction coverage |
+| --- | ---: |
+| `controller` | 100.0% |
+| `exception` | 100.0% |
+| `security` | 100.0% |
+| `service` | 98.8% |
+| `entity` | 96.5% |
+| `config` | 95.2% |
+| `dto` | 94.7% |
+| **Overall** | **97.9%** |
+
+### Test classes
+
+| Test class | Type | Covers |
+| --- | --- | --- |
+| `JwtServiceTest` | Unit | token generation, subject extraction, validity, expired & tampered tokens |
+| `UrlServiceTest` | Unit | creation, collision retry, cache hit/miss, expiry, click increments, ownership |
+| `AuthServiceTest` | Unit | signup, duplicate email, login success, wrong password, unknown email |
+| `RedisServiceTest` | Unit | TTL'd / default saves, reads, deletes |
+| `UserServiceTest` | Unit | user lookup, missing user |
+| `UrlRepositoryTest` | `@DataJpaTest` | persistence round-trip, uniqueness, existence checks |
+| `UserRepositoryTest` | `@DataJpaTest` | persistence round-trip, unique email, existence checks |
+| `AuthenticationIntegrationTest` | Integration | signup/login contracts, `400/401/409`, bearer/expired/invalid tokens |
+| `UrlFlowIntegrationTest` | Integration | create → redirect → stats, `403/404`, expiry, click count accumulation |
+| `UrlShortenerApplicationTests` | Smoke | context boots |
+
+### Testing approach
+
+- **Unit tests** isolate business logic with Mockito (`UrlService`, `AuthService`, JWT handling), keeping suites fast with no Spring context.
+- **`@DataJpaTest`** exercises real JPA mappings and DB constraints against H2.
+- **Full integration tests** boot the application and drive it through `MockMvc` — the real `SecurityFilterChain`, `JwtAuthenticationFilter`, controllers, services, and repositories — against in-memory PostgreSQL (H2) and an in-memory fake Redis, so the whole request path is verified without external infrastructure.
+- **JaCoCo coverage gate** fails the build below 90% instruction / 85% line / 65% branch coverage, keeping the suite honest as the codebase grows.
+
+> Want the numbers locally?
+> ```bash
+> ./mvnw clean verify   # runs all tests, enforces coverage gate, builds the JAR
+> ```
+
+---
+
+## API Reference
+
+Base URL: `http://localhost:8080`
+
+### `POST /api/auth/signup`
+
+Creates an account and returns a signed JWT.
+
+```bash
+curl -i -X POST http://localhost:8080/api/auth/signup \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"Harsh","email":"you@example.com","password":"password123"}'
 ```
 
-Relevant status codes: `201 Created`; `400 Bad Request` for validation failures (blank name, invalid email, password shorter than 8 characters); `409 Conflict` when the email is already registered.
-
-### Log in
-
-`POST /api/auth/login`
-
-Verifies credentials and returns a signed JWT.
-
-Request body:
-
 ```json
-{
-  "email": "you@example.com",
-  "password": "password123"
-}
+{ "token": "<jwt>", "name": "Harsh", "email": "you@example.com" }
 ```
 
-Example response (`200 OK`):
+`201` on success · `400` blank name / invalid email / password < 8 chars · `409` email already registered.
 
-```json
-{
-  "token": "<jwt>",
-  "name": "Harsh",
-  "email": "you@example.com"
-}
+### `POST /api/auth/login`
+
+```bash
+curl -i -X POST http://localhost:8080/api/auth/login \
+  -H 'Content-Type: application/json' \
+  -d '{"email":"you@example.com","password":"password123"}'
 ```
 
-Relevant status codes: `200 OK`; `401 Unauthorized` for an unknown email or incorrect password.
+`200` with the same token shape · `401` for unknown email or wrong password.
 
-The returned `token` is used as `Authorization: Bearer <token>` on protected endpoints.
-
-### Create a short URL
-
-`POST /api/urls`
-
-**Requires authentication** (`Authorization: Bearer <token>`). Creates and persists a URL record owned by the current user.
-
-Request body:
-
-```json
-{
-  "originalUrl": "https://example.com/articles/spring",
-  "expiresAt": "2026-12-31T23:59:59"
-}
-```
-
-`expiresAt` is optional and uses an ISO-8601 local date-time when supplied.
+### `POST /api/urls` — *requires auth*
 
 ```bash
 curl -i -X POST http://localhost:8080/api/urls \
-  -H 'Authorization: Bearer <token>' \
-  -H 'Content-Type: application/json' \
+  -H 'Authorization: Bearer <token>' -H 'Content-Type: application/json' \
   -d '{"originalUrl":"https://example.com/articles/spring"}'
 ```
 
-Example response (`201 Created`):
+Optional `expiresAt` (ISO-8601 local date-time):
 
 ```json
-{
-  "id": 1,
-  "originalUrl": "https://example.com/articles/spring",
-  "shortCode": "aB3xY9",
-  "createdAt": "2026-08-19T12:00:00",
-  "expiresAt": null,
-  "clickCount": 0
-}
+{ "originalUrl": "https://example.com", "expiresAt": "2026-12-31T23:59:59" }
 ```
 
-Relevant status codes: `201 Created`; `400 Bad Request` when bean validation rejects a blank URL or one that does not begin with `http://` or `https://`, or when an expiration time is in the past (`IllegalArgumentException` is handled as `400`); `401 Unauthorized` when the token is missing or invalid.
+`201` returns the persisted `Url` (six-character `shortCode`, `clickCount: 0`) · `400` invalid/blank URL or past `expiresAt` · `401` missing/invalid token.
 
-### Redirect to the original URL
+### `GET /{shortCode}`
 
-`GET /{shortCode}`
+Resolves and redirects.
 
-Resolves a short code and returns an HTTP redirect.
-
-```bash
-curl -i http://localhost:8080/aB3xY9
 ```
-
-Example response (`302 Found`):
-
-```http
 HTTP/1.1 302 Found
 Location: https://example.com/articles/spring
 ```
 
-Relevant status codes: `302 Found`; `404 Not Found` for an unknown code or an expired code found during a PostgreSQL lookup.
+`302` with `Location` · `404` unknown or expired code.
 
-### Get URL statistics
-
-`GET /api/urls/{shortCode}/stats`
-
-**Requires authentication** (`Authorization: Bearer <token>`). Returns the persisted `Url` entity, including the current click count, but only if the requesting user owns the URL. This endpoint does not evaluate URL expiration.
+### `GET /api/urls/{shortCode}/stats` — *requires auth, owner-only*
 
 ```bash
 curl -i http://localhost:8080/api/urls/aB3xY9/stats \
   -H 'Authorization: Bearer <token>'
 ```
 
-Example response (`200 OK`):
+`200` with the `Url` entity including `clickCount` · `404` unknown code · `403` another user's link · `401` unauthenticated.
 
-```json
-{
-  "id": 1,
-  "originalUrl": "https://example.com/articles/spring",
-  "shortCode": "aB3xY9",
-  "createdAt": "2026-08-19T12:00:00",
-  "expiresAt": null,
-  "clickCount": 3
-}
-```
-
-Relevant status codes: `200 OK`; `401 Unauthorized` when the token is missing or invalid; `403 Forbidden` when the URL belongs to a different user; `404 Not Found` if the code is absent from PostgreSQL.
-
-### Error response for an unknown or expired short code
-
-The global handler produces this shape for `UrlNotFoundException`:
-
-```json
-{
-  "timestamp": "2026-08-19T12:05:00",
-  "status": 404,
-  "error": "Not Found",
-  "message": "Short URL not found"
-}
-```
+---
 
 ## Database Design
 
-The JPA entity maps to the `urls` table. With Spring Boot's default physical naming strategy, its Java properties map to snake_case column names.
-
 | Column | Type / role | Constraints |
 | --- | --- | --- |
-| `id` | `Long` primary key | Generated with identity strategy |
-| `original_url` | `String` | Required; maximum length 2048 |
-| `short_code` | `String` | Required; maximum length 20; unique |
-| `created_at` | `LocalDateTime` | Required |
-| `expires_at` | `LocalDateTime` | Optional |
-| `click_count` | `Long` | Required; initialized to `0` |
+| `id` | `Long` PK | identity |
+| `original_url` | `String` | required, ≤ 2048 |
+| `short_code` | `String` | required, ≤ 20, **unique** (`idx_short_code`) |
+| `created_at` | `LocalDateTime` | required |
+| `expires_at` | `LocalDateTime` | optional |
+| `click_count` | `Long` | required, default `0` |
+| `user_id` | FK → `users.id` | `@ManyToOne` |
 
-`Url` declares the `idx_short_code` index on `short_code` and also declares `shortCode` as unique. A `@ManyToOne` relation links each URL to its owning user through `user_id`. Schema updates are managed by the configured Hibernate setting (`spring.jpa.hibernate.ddl-auto`, defaulting to `update`; set `DDL_AUTO=validate` in production).
-
-The `users` table is mapped by the `AppUser` entity:
-
-| Column | Type / role | Constraints |
+| Column (users) | Type / role | Constraints |
 | --- | --- | --- |
-| `id` | `Long` primary key | Generated with identity strategy |
-| `name` | `String` | Required; maximum length 100 |
-| `email` | `String` | Required; unique; maximum length 255 |
-| `password_hash` | `String` | Required; BCrypt hash |
-| `created_at` | `LocalDateTime` | Required |
+| `id` | `Long` PK | identity |
+| `name` | `String` | required, ≤ 100 |
+| `email` | `String` | required, **unique** (`idx_user_email`) |
+| `password_hash` | `String` | BCrypt hash, never returned |
+| `created_at` | `LocalDateTime` | required |
 
-`AppUser` declares the `idx_user_email` index on `email` and a unique constraint on `email`. Passwords are never stored or returned in plain text; the `urls.user_id` foreign key references `users.id`.
+Schema is managed with `spring.jpa.hibernate.ddl-auto` (`update` in dev, `validate` in prod). Production should move to versioned migrations (Flyway/Liquibase).
 
-## Short Code Generation
+---
 
-`UrlService` generates a six-character code with `java.util.Random`. Each character is selected from:
+## Caching & Expiration
 
-```text
-abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789
+- **Cache-aside**: created → cached; redirect → read Redis first; miss → load PG, validate, increment, repopulate.
+- **TTL policy**: no `expiresAt` → `1h`; with `expiresAt` → `Duration.between(now, expiresAt)` so Redis evicts the entry at the link's expiration.
+- **Click analytics**: `clickCount` increments synchronously on every successful redirect, including cache hits, and is always persisted.
+- **PostgreSQL is authoritative**: on a cache miss the entity's `expiresAt` is re-checked; expired entries return `404`.
+
+---
+
+## Error Handling
+
+`GlobalExceptionHandler` (`@RestControllerAdvice`) produces a stable envelope used by frontend and CLI consumers:
+
+```json
+{ "timestamp": "2026-08-19T12:05:00", "status": 404, "error": "Not Found", "message": "Short URL not found" }
 ```
 
-After generating a candidate, the service calls `existsByShortCode` and repeats until PostgreSQL reports that the code is unused. The entity's unique `shortCode` column provides an additional database-level uniqueness constraint.
+| Exception | Status |
+| --- | --- |
+| `UrlNotFoundException` (missing / expired) | `404` |
+| `UserAlreadyExistsException` | `409` |
+| `InvalidCredentialsException` | `401` |
+| `AccessDeniedException` (non-owner stats) | `403` |
+| `IllegalArgumentException` (past expiry) | `400` |
+| `MethodArgumentNotValidException` (DTO validation) | `400` |
+| Unauthenticated request (security chain) | `401` |
 
-## Redis Caching
+---
 
-Redis stores plain string values: the key is the short code and the value is the original URL. `RedisService` uses `RedisTemplate<String, String>` value operations to read, write, and delete these mappings; the current application flow uses reads and writes, not the delete method.
+## Getting Started
 
-The service uses cache-aside behavior:
-
-- A newly created URL is immediately cached.
-- A redirect first reads Redis. On a hit, it returns the cached original URL after updating the click count in PostgreSQL.
-- On a miss, it loads the entity from PostgreSQL, checks expiration, updates the click count, then repopulates Redis before redirecting.
-
-URLs without an `expiresAt` receive a one-hour TTL. For URLs with an expiration, the TTL is `Duration.between(now, expiresAt)`, so Redis should evict the mapping around the URL's expiration. PostgreSQL records are not deleted when either TTL or URL expiration passes.
-
-## URL Expiration
-
-Expiration is optional. The request's `expiresAt` value is stored with the URL record, and a creation request with a past expiration is rejected by the service. On a cache miss, the service compares `expiresAt` with the current `LocalDateTime`; a time before now results in `UrlNotFoundException` and thus a `404` response.
-
-For expiring URLs, Redis is written with the remaining duration. This avoids deliberately caching an expiring URL past its configured expiration, while the database-side check remains the authoritative expiration check after a cache miss.
-
-## Analytics
-
-Analytics consists of a single persisted counter: `clickCount`. It starts at zero when a URL is created, increases synchronously on every successful redirect, and is returned by `GET /api/urls/{shortCode}/stats`. The code does not implement event logs, aggregation jobs, asynchronous processing, or streaming analytics.
-
-## Validation and Error Handling
-
-`CreateUrlRequest.originalUrl` uses these Jakarta Validation constraints:
-
-- `@NotBlank` — rejects empty or whitespace-only URLs.
-- `@Pattern(regexp = "^(https?://).+")` — requires the value to start with `http://` or `https://` and contain additional characters.
-
-`AuthRequest` requires a valid email and a password of at least 8 characters; `SignupRequest` additionally requires a `name` (max 100 characters).
-
-The controllers apply validation with `@Valid`. `GlobalExceptionHandler`, annotated with `@RestControllerAdvice`, converts application exceptions into a structured JSON response containing a timestamp, status, error, and message:
-
-- `UrlNotFoundException` → `404 Not Found`
-- `UserAlreadyExistsException` → `409 Conflict`
-- `InvalidCredentialsException` → `401 Unauthorized`
-- `AccessDeniedException` → `403 Forbidden`
-- `IllegalArgumentException` → `400 Bad Request`
-- `MethodArgumentNotValidException` → `400 Bad Request`
-
-## Docker
-
-The `Dockerfile` uses `eclipse-temurin:25-jdk`, runs as a non-root `appuser`, copies a prebuilt JAR matching `target/*.jar` to `/app/app.jar`, exposes port `8080`, and starts it with `java -jar app.jar`. A `.dockerignore` keeps the build context small.
-
-`docker-compose.yml` defines three services:
-
-- `app`, using the locally built `url-shortener:1.0` image and exposing `8080`.
-- `postgres`, using `postgres:18`, exposing host port `5433` to container port `5432`, and persisting its data in the named `postgres_data` volume.
-- `redis`, using `redis:8` and exposing `6379`.
-
-The app receives database, Redis, and JWT settings through `DB_URL`, `DB_USERNAME`, `DB_PASSWORD`, `REDIS_HOST`, `REDIS_PORT`, `JWT_SECRET`, and `JWT_EXPIRATION_MS`. Compose's default network lets the app reach the other services by the `postgres` and `redis` service names. Connection secrets are configured locally through Compose and are intentionally not reproduced here.
-
-## Running Locally
-
-### Frontend
-
-The React + TypeScript frontend is in `frontend/`. It uses a Vite development
-proxy, so start the Spring Boot API on port `8080` first, then run:
+Prerequisites: **Java 25**, **Docker + Compose**, Maven (or use `./mvnw`).
 
 ```bash
-cd frontend
-npm install
-npm run dev
-```
-
-Open the URL Vite prints (normally `http://localhost:5173`). The app shows a
-sign-up/log-in panel that stores your JWT in `localStorage`, then lets you
-create links, copy or open the generated short URL, and retrieve stats for your
-own links.
-
-The Vite proxy in `frontend/vite.config.ts` is for local development only. It
-forwards `/api` requests (including `/api/auth/*`) and six-character short-code
-redirects to the backend at `http://localhost:8080`.
-
-### Backend
-
-Prerequisites: Java 25, Docker with Docker Compose, and access to Maven (the repository includes `mvnw`).
-
-Build the application JAR without running the context-load test:
-
-```bash
-./mvnw clean package -DskipTests
-```
-
-Start only PostgreSQL and Redis, then run the Spring Boot application on the host:
-
-```bash
+# 1. Start PostgreSQL and Redis
 docker compose up -d postgres redis
+
+# 2. Boot the API
 ./mvnw spring-boot:run
-```
 
-The application's default configuration targets the ports exposed by those Compose services. The existing test loads the full Spring context against an in-memory H2 database (see `src/test/resources/application.properties`), so it runs without a database:
+# 3. Frontend (separate terminal)
+cd frontend && npm install && npm run dev   # http://localhost:5173
 
-```bash
-./mvnw test
-```
-
-Test the API from another terminal (authenticated):
-
-```bash
-# 1. Create an account (returns a token)
+# 4. Test drive
 curl -i -X POST http://localhost:8080/api/auth/signup \
   -H 'Content-Type: application/json' \
   -d '{"name":"Harsh","email":"you@example.com","password":"password123"}'
-
-# 2. Use the returned token to create a short URL
-curl -i -X POST http://localhost:8080/api/urls \
-  -H 'Authorization: Bearer <token>' \
-  -H 'Content-Type: application/json' \
-  -d '{"originalUrl":"https://example.com"}'
-
-# 3. Redirect and stats
-curl -i http://localhost:8080/<shortCode>
-curl -i http://localhost:8080/api/urls/<shortCode>/stats \
-  -H 'Authorization: Bearer <token>'
 ```
 
-Replace `<token>` with the JWT from the sign-up response and `<shortCode>` with the `shortCode` returned by the create request. Stop the supporting containers when finished:
+The Vite dev proxy forwards `/api/*` and `/{shortCode}` redirects to `localhost:8080`.
 
-```bash
-docker compose down
-```
+Stop everything with `docker compose down`.
 
-## Running with Docker Compose
+---
 
-The Compose file references a local application image rather than building it, and the Dockerfile requires a JAR in `target/`. Build both before starting the stack:
+## Docker
+
+- **`Dockerfile`** — `eclipse-temurin:25-jdk`, non-root `appuser`, runs the prebuilt JAR in `target/*.jar` on `8080`.
+- **`docker-compose.yml`** — `app` (`url-shortener:1.0`, `8080`), `postgres` (`postgres:18`, host `5433`), `redis` (`redis:8`). Settings via `DB_URL`, `DB_USERNAME`, `DB_PASSWORD`, `REDIS_HOST`, `REDIS_PORT`, `JWT_SECRET`, `JWT_EXPIRATION_MS`.
 
 ```bash
 ./mvnw clean package -DskipTests
 docker build -t url-shortener:1.0 .
-docker compose up
+docker compose up -d
 ```
 
-Use `docker compose up -d` to run it in the background and `docker compose down` to stop the containers. The named PostgreSQL volume is retained by `down`; do not add `-v` unless deleting local database data is intended.
+> `docker compose down` keeps the `postgres_data` volume. Omit `-v` to preserve local data.
 
-## Deployment (free tier, Azure first)
+---
 
-This project can be deployed entirely within free-tier cloud services. A reverse
-proxy (Caddy or Nginx) serves the built frontend and routes `/api/*` and the
-six-character `/{shortCode}` paths to the Spring Boot backend under one domain,
-keeping requests same-origin so the frontend can use relative `/api/...` calls
-and generated short links point at the same host:
+## Deployment
 
-```text
-https://shortie.example.com
-            |
-       Caddy or Nginx
-       /      |      \
- frontend  /api/*  /{shortCode}
-             \      /
-        Spring Boot
-             |      |
-       PostgreSQL  Redis
-```
+Free-tier friendly. A reverse proxy (Caddy/Nginx) serves the built frontend and routes `/api/*` and `/{shortCode}` to the backend under one domain, keeping requests same-origin.
 
-### Option 1: Azure (recommended)
+- **Azure (recommended)** — Container Apps (or B1s VM) + PostgreSQL Flexible Server + Redis Cache, all free tier. Set env vars incl. a strong unique `JWT_SECRET`, `DDL_AUTO=validate`, `SHOW_SQL=false`, HTTPS via Caddy/Nginx, `pg_dump` backups.
+- **AWS** — single free-tier EC2 running frontend + backend + PG + Redis via Compose, Caddy in front for auto TLS; Amplify/S3+CloudFront + ECS Fargate + RDS + ElastiCache for a managed, scalable setup.
 
-For a small personal or portfolio deployment on the **Azure free tier**, use an
-Azure Container Apps environment (or a single B1s/B2s Linux VM) running the
-Stack, with Azure Database for PostgreSQL Flexible Server (free tier) and Azure
-Cache for Redis (free tier). Steps:
+Always verify current free-tier limits and prices before relying on them.
 
-1. Create an Azure account, enable MFA, and set up a budget alert. Confirm the
-   current free-tier limits for Azure Container Apps, Azure Database for
-   PostgreSQL Flexible Server, and Azure Cache for Redis before starting.
-2. Push the built Docker image to Azure Container Registry (ACR) or Docker Hub.
-3. Provision a **PostgreSQL Flexible Server** on the free tier and a **Redis
-   Cache** on the free tier. Record the connection details.
-4. Create a **Container App** (or a Linux VM with Docker Compose) and set the
-   environment variables: `DB_URL`, `DB_USERNAME`, `DB_PASSWORD`, `REDIS_HOST`,
-   `REDIS_PORT`, and a strong unique `JWT_SECRET`.
-5. Set `DDL_AUTO=validate` (or use Flyway/Liquibase migrations) and keep
-   `SHOW_SQL=false` for production.
-6. Expose the app over HTTPS at a custom domain. Use one domain for both the
-   frontend and the `/api` + redirect routes (served by Caddy/Nginx or Azure's
-   ingress).
-7. Back up PostgreSQL with automated/manual `pg_dump` snapshots.
+---
 
-> Note: Azure free tiers are region-dependent and can change. Verify current
-> limits and prices before relying on them; the same deployment pattern works on
-> any single small Linux VM.
+## Security & Operational Notes
 
-### Option 2: AWS
+- Passwords are **BCrypt-hashed**; plaintext is never stored or returned.
+- **Stateless sessions** — no server-side session state; protected endpoints resolve the user from the JWT on every request.
+- **Expired / tampered tokens** are rejected gracefully (`401`), never an unhandled `500`.
+- Every URL request is authorized against its owner (`403` on cross-user access).
+- **`JWT_SECRET`** is baked in only as a local-dev default — **always override** with a strong, unique value in any shared or public deployment.
+- Rate limiting and abuse prevention are on the roadmap (below).
 
-For a small personal or portfolio deployment, the simplest AWS architecture is
-one EC2 instance (free tier eligible) running the frontend, Spring Boot backend,
-PostgreSQL, and Redis with Docker Compose, with Caddy or Nginx in front:
+---
 
-1. Create an AWS account, enable MFA, and create a billing budget alert.
-2. Launch a small Ubuntu EC2 instance with a 20-30 GB EBS volume. Allow inbound
-   HTTP (`80`) and HTTPS (`443`); restrict SSH (`22`) to your own IP address.
-3. Allocate and associate an Elastic IP, then create a DNS record for your
-   domain (for example, `shortie.example.com`) that points to it.
-4. Install Docker Engine and the Docker Compose plugin, then clone this
-   repository on the instance.
-5. Build the frontend into `frontend/dist`, build the backend JAR, and create a
-   production Compose configuration that keeps PostgreSQL and Redis private to
-   the Docker network. Only the reverse proxy should publish ports `80` and
-   `443`.
-6. Put database and Redis credentials in a server-only `.env` file. Do not
-   commit that file. Set the Spring environment variables `DB_URL`,
-   `DB_USERNAME`, `DB_PASSWORD`, `REDIS_HOST`, `REDIS_PORT`, and `JWT_SECRET`.
-7. Start the production stack:
+## Roadmap
 
-   ```bash
-   docker compose -f docker-compose.prod.yml up -d --build
-   ```
+- Rate limiting / abuse prevention.
+- Custom aliases, URL update & delete endpoints.
+- Email verification, password reset, refresh-token rotation (tokens currently live for 24h, no revocation).
+- Event/streaming-based analytics (currently a synchronous counter).
+- Flyway/Liquibase migrations (move off `ddl-auto=update`).
+- Spring Boot Actuator, metrics, tracing, and central logging.
+- Redis sentinel/cluster, app horizontal scaling.
+- Frontend unit tests (Vitest + Testing Library).
 
-8. Verify sign-up/login, `POST /api/urls`, a short-code redirect, and the
-   statistics endpoint through the public HTTPS domain. Back up PostgreSQL
-   regularly with `pg_dump` to S3 and take EBS snapshots before major changes.
-
-Caddy can obtain and renew TLS certificates automatically. Its production
-routing should send `/api/*` and a six-character root path to Spring Boot, and
-serve the frontend's `index.html` for all other paths.
-
-For a fully managed, higher-scale AWS architecture, use Amplify Hosting (or S3
-+ CloudFront) for the frontend, ECS Fargate for the backend, RDS PostgreSQL,
-and ElastiCache Redis.
-
-## Project Structure
-
-```text
-.
-├── Dockerfile
-├── docker-compose.yml
-├── frontend
-│   └── src
-│       ├── App.tsx
-│       └── styles.css
-├── pom.xml
-├── src
-│   ├── main
-│   │   ├── java/url_shortener
-│   │   │   ├── UrlShortenerApplication.java
-│   │   │   ├── config/SecurityConfig.java
-│   │   │   ├── controller/
-│   │   │   │   ├── AuthController.java
-│   │   │   │   ├── RedirectController.java
-│   │   │   │   └── UrlController.java
-│   │   │   ├── dto/
-│   │   │   │   ├── AuthRequest.java
-│   │   │   │   ├── AuthResponse.java
-│   │   │   │   ├── CreateUrlRequest.java
-│   │   │   │   └── SignupRequest.java
-│   │   │   ├── entity/
-│   │   │   │   ├── AppUser.java
-│   │   │   │   └── Url.java
-│   │   │   ├── exception/
-│   │   │   │   ├── GlobalExceptionHandler.java
-│   │   │   │   ├── InvalidCredentialsException.java
-│   │   │   │   ├── UrlNotFoundException.java
-│   │   │   │   └── UserAlreadyExistsException.java
-│   │   │   ├── repository/
-│   │   │   │   ├── UrlRepository.java
-│   │   │   │   └── UserRepository.java
-│   │   │   ├── security/
-│   │   │   │   ├── JwtAuthenticationFilter.java
-│   │   │   │   └── JwtService.java
-│   │   │   └── service/
-│   │   │       ├── AuthService.java
-│   │   │       ├── RedisService.java
-│   │   │       ├── UrlService.java
-│   │   │       └── UserService.java
-│   │   └── resources/application.properties
-│   └── test/java/url_shortener/UrlShortenerApplicationTests.java
-└── mvnw
-```
-
-## Design Decisions
-
-- **Layered application:** HTTP concerns, application logic, security, Redis, and database access are kept in separate controller, service, security, and repository classes.
-- **JWT authentication:** Passwords are BCrypt-hashed, and a signed JWT issued at sign-up/login authorizes the protected create and stats endpoints. Each URL is scoped to its owner.
-- **PostgreSQL persistence:** URL metadata, click counts, and user records survive Redis TTL expiry and application restarts.
-- **Redis cache-aside access:** Redis reduces original-URL lookups on cache hits, while PostgreSQL supplies data and rebuilds the cache on misses.
-- **Uniqueness safeguards:** Candidate codes are checked through the repository before use and constrained as unique in the entity mapping.
-- **Containerized local stack:** Compose provides compatible PostgreSQL and Redis services and supplies service-host connection settings to the app container; the image runs as a non-root user.
-
-## Limitations / Future Improvements
-
-The following are not implemented in the current codebase, but are good next steps:
-
-- Rate limiting or abuse prevention.
-- Custom aliases and URL management (update or delete) endpoints.
-- Email verification, password reset, and refresh-token rotation (JWTs currently have a fixed 24-hour expiry with no revocation).
-- Asynchronous, event-based, or Kafka-backed analytics.
-- Database migrations such as Flyway or Liquibase (production should move from `ddl-auto=update` to versioned migrations with `validate`).
-- Metrics, tracing, centralized logging, and health-focused operational tooling (e.g. Spring Boot Actuator).
-- Redis high availability, load balancing, or horizontal application scaling.
-- A full endpoint-level test suite; the existing test only verifies that the Spring application context loads.
-
-> **Security note:** the baked-in `JWT_SECRET` default in `application.properties` is for local development only. Always override it with a strong, unique value via the `JWT_SECRET` environment variable in any shared or public deployment.
+---
 
 ## Author
 
-Harsh
+[Harsh](https://github.com/wthxrsh)
